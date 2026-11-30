@@ -7,8 +7,10 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const diskFs = process.versions.electron ? require('original-fs') : fs;
 const crypto = require('crypto');
 const { spawn, execFile, execFileSync } = require('child_process');
+const { Worker } = require('node:worker_threads');
 const S = require('./scheduler.js');
 const { applyLockedNavigationGuards, hardenLockedSession } = require('./locked-browser.js');
 
@@ -2720,40 +2722,60 @@ function integrityTargets(dir) {
     return fs.statSync(file).isFile();
   });
 }
-function sha256File(file) {
-  const hash = crypto.createHash('sha256');
-  hash.update(fs.readFileSync(file));
-  return hash.digest('hex');
+function sha256(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
 }
-function buildIntegrityManifest(dir) {
-  return {
-    version: appVersion(),
-    files: integrityTargets(dir).map((file) => {
-      const st = fs.statSync(file);
-      return {
-        path: path.relative(dir, file),
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        sha256: sha256File(file)
-      };
-    })
-  };
+async function readIntegrityFile(file) {
+  // Electron resolves package.json inside the archive; this read is small.
+  if (path.basename(file) === 'package.json') return fs.readFileSync(file);
+  return fs.promises.readFile(file);
 }
-function verifyIntegrityManifest(dir, manifest, verifyHashes = false) {
-  if (!manifest || !Array.isArray(manifest.files) || !manifest.files.length) return false;
-  try {
-    const listed = new Set(manifest.files.map((entry) => path.resolve(dir, entry.path)));
-    if (!listed.has(sourceExecutable(dir)) || !listed.has(packageJsonPath(dir))) return false;
-    return manifest.files.every((entry) => {
-      const file = path.resolve(dir, entry.path);
-      const root = path.resolve(dir) + path.sep;
-      if (!file.startsWith(root) || !fs.existsSync(file)) return false;
-      const st = fs.statSync(file);
-      if (!st.isFile() || st.size !== entry.size) return false;
-      // mtime הוא בדיקת cheap path; Hash הוא מקור האמת כשמטא-דאטה השתנה.
-      if (!verifyHashes && Number(st.mtimeMs) === Number(entry.mtimeMs)) return true;
-      return sha256File(file) === String(entry.sha256 || '').toLowerCase();
+async function buildIntegrityManifest(dir) {
+  const files = [];
+  for (const file of integrityTargets(dir)) {
+    const st = fs.statSync(file);
+    files.push({
+      path: path.relative(dir, file),
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      sha256: sha256(await readIntegrityFile(file))
     });
+  }
+  return { version: appVersion(), files };
+}
+function* integrityFilesToHash(dir, manifest, verifyHashes) {
+  if (!manifest || !Array.isArray(manifest.files) || !manifest.files.length) {
+    throw new Error('Invalid installation integrity manifest');
+  }
+  const listed = new Set(manifest.files.map((entry) => path.resolve(dir, entry.path)));
+  if (!listed.has(sourceExecutable(dir)) || !listed.has(packageJsonPath(dir))) {
+    throw new Error('Installation integrity manifest is missing required files');
+  }
+  const root = path.resolve(dir) + path.sep;
+  for (const entry of manifest.files) {
+    const file = path.resolve(dir, entry.path);
+    if (!file.startsWith(root)) throw new Error('Integrity manifest file is outside the installation');
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size !== entry.size) throw new Error('Installation file does not match the manifest');
+    if (verifyHashes || Number(st.mtimeMs) !== Number(entry.mtimeMs)) {
+      yield [file, String(entry.sha256 || '').toLowerCase()];
+    }
+  }
+}
+function verifyIntegrityManifest(dir, manifest) {
+  try {
+    for (const [file, hash] of integrityFilesToHash(dir, manifest, false)) {
+      if (sha256(fs.readFileSync(file)) !== hash) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+async function verifyInstallationHashes(dir, manifest) {
+  try {
+    for (const [file, hash] of integrityFilesToHash(dir, manifest, true)) {
+      if (sha256(await readIntegrityFile(file)) !== hash) return false;
+    }
+    return true;
   } catch { return false; }
 }
 function protectedCopyIntegrity() {
@@ -2783,15 +2805,37 @@ async function saveInstallManifest(dir, manifest) {
   }
 }
 
+function copyInstallationTree(src, staged) {
+  const excluded = [installManifestFile(src), path.join(src, 'settings.backup.json')];
+  const options = { recursive: true, preserveTimestamps: true };
+  if (!process.versions.electron) {
+    return fs.promises.cp(src, staged, { ...options, filter: (entry) => !excluded.includes(entry) });
+  }
+  // Electron's synchronous copy expands ASARs into directories. Preserve that
+  // behavior off the main thread so the watchdog still receives heartbeats.
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(`
+      const fs = require('fs');
+      const { src, staged, options, excluded } = require('node:worker_threads').workerData;
+      fs.cpSync(src, staged, { ...options, filter: (entry) => !excluded.includes(entry) });
+    `, { eval: true, workerData: { src, staged, options, excluded } });
+    worker.once('error', reject);
+    worker.once('exit', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error('Installation copy worker exited with code ' + code));
+    });
+  });
+}
+
 async function replaceVerifiedTree(src, dst, manifest, prepare) {
   const previous = dst + '.restore-previous';
   // A process may have stopped between the two renames.
   if (fs.existsSync(previous)) {
     if (!fs.existsSync(dst)) fs.renameSync(previous, dst);
-    else if (verifyIntegrityManifest(dst, manifest, true)) fs.rmSync(previous, { recursive: true, force: true });
+    else if (await verifyInstallationHashes(dst, manifest)) await diskFs.promises.rm(previous, { recursive: true, force: true });
     else throw new Error('Previous installation is still awaiting recovery');
   }
-  if (!verifyIntegrityManifest(src, manifest, true)) throw new Error('Installation source failed verification');
+  if (!await verifyInstallationHashes(src, manifest)) throw new Error('Installation source failed verification');
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   const staged = fs.mkdtempSync(dst + '.stage-');
   try {
@@ -2799,12 +2843,8 @@ async function replaceVerifiedTree(src, dst, manifest, prepare) {
       '/grant:r', '*S-1-5-32-545:(OI)(CI)RX', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F'])) {
       throw new Error('Unable to protect installation staging directory');
     }
-    fs.cpSync(src, staged, {
-      recursive: true,
-      preserveTimestamps: true,
-      filter: (item) => item !== installManifestFile(src) && item !== path.join(src, 'settings.backup.json')
-    });
-    if (!verifyIntegrityManifest(staged, manifest, true)) throw new Error('Staged installation failed verification');
+    await copyInstallationTree(src, staged);
+    if (!await verifyInstallationHashes(staged, manifest)) throw new Error('Staged installation failed verification');
     atomicWrite(installManifestFile(staged), JSON.stringify(manifest, null, 2));
     if (prepare) prepare(staged);
 
@@ -2817,10 +2857,10 @@ async function replaceVerifiedTree(src, dst, manifest, prepare) {
       if (hadPrevious) fs.renameSync(previous, dst);
       throw err;
     }
-    try { fs.rmSync(previous, { recursive: true, force: true }); }
+    try { await diskFs.promises.rm(previous, { recursive: true, force: true }); }
     catch { logEvent('installation-cleanup-pending', { dir: dst }); }
   } finally {
-    try { fs.rmSync(staged, { recursive: true, force: true }); }
+    try { await diskFs.promises.rm(staged, { recursive: true, force: true }); }
     catch { logEvent('installation-staging-cleanup-failed', { dir: dst }); }
   }
 }
@@ -3075,7 +3115,7 @@ async function ensureProtectedCopy() {
       saveInstallInfo();
       return true; // העותק עדכני — אין צורך להעתיק שוב
     }
-    const manifest = buildIntegrityManifest(src);
+    const manifest = await buildIntegrityManifest(src);
     await stopSystemGuardForRefresh();
     try {
       await replaceVerifiedTree(src, dst, manifest, stageProtectedSettings);
@@ -5683,7 +5723,12 @@ async function runWatchdog() {
       lastMainSpawn = Date.now();
       // אם הראשי תקוע (לא מת) — לחסל אותו כדי שישתחרר ה-instance lock
       const hb = readHeartbeat(mainHbFile());
-      if (hb && isProcessAlive(hb.pid)) { try { process.kill(hb.pid); } catch { /* ignore */ } }
+      if (hb && isProcessAlive(hb.pid)) {
+        try {
+          process.kill(hb.pid);
+          logEvent('watchdog-main-restarted', { pid: hb.pid, heartbeatAgeMs: Date.now() - hb.ts });
+        } catch { /* ignore */ }
+      }
       spawnMainApp();
     }
   };

@@ -10,6 +10,18 @@ function Assert-PlainPath($Path) {
     }
 }
 
+function Get-PolicyAccessEntries($Acl) {
+    $rules = @($Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $descriptor.DiscretionaryAcl -or $descriptor.DiscretionaryAcl.Count -ne $rules.Count) {
+        throw 'Unsupported entries in policy ACL'
+    }
+    $rules | ForEach-Object {
+        '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.IdentityReference.Value, [int]$_.FileSystemRights,
+            [int]$_.AccessControlType, [int]$_.InheritanceFlags, [int]$_.PropagationFlags, $_.IsInherited
+    }
+}
+
 function Set-PolicyAcl($Path, [bool]$Directory) {
     Assert-PlainPath $Path
     $sections = [Security.AccessControl.AccessControlSections]'Owner,Access'
@@ -23,9 +35,11 @@ function Set-PolicyAcl($Path, [bool]$Directory) {
     $acl.SetSecurityDescriptorSddlForm($descriptor, $sections)
     Set-Acl -LiteralPath $Path -AclObject $acl
     $actual = Get-Acl -LiteralPath $Path
+    $expectedEntries = @(Get-PolicyAccessEntries $acl | Sort-Object)
+    $actualEntries = @(Get-PolicyAccessEntries $actual | Sort-Object)
     if ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
-        $actual.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne
-        $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)) {
+        -not $actual.AreAccessRulesProtected -or
+        ($actualEntries -join ';') -cne ($expectedEntries -join ';')) {
         throw "Unexpected ACL on $Path"
     }
 }

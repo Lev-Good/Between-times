@@ -7,7 +7,19 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('bhz-policy-test-' + [Guid]::NewGu
 # process's files. The VM integration test checks effective NTFS permissions.
 $acls = @{}
 function Set-Acl($LiteralPath, $AclObject) { $acls[$LiteralPath] = $AclObject }
-function Get-Acl($LiteralPath) { return $acls[$LiteralPath] }
+$aclFault = ''
+function Get-Acl($LiteralPath) {
+    $written = $acls[$LiteralPath]
+    $sections = [Security.AccessControl.AccessControlSections]'Owner,Access'
+    # Windows reports PAI after writing a protected ACL, even when the ACEs are unchanged.
+    $observed = $written.GetSecurityDescriptorSddlForm($sections).Replace('D:P(', 'D:PAI(')
+    if ($aclFault -eq 'extra-write') { $observed += '(A;;FW;;;BU)' }
+    if ($aclFault -eq 'owner') { $observed = $observed.Replace('O:BA', 'O:BU') }
+    if ($aclFault -eq 'inheritance') { $observed = $observed.Replace('D:PAI', 'D:AI') }
+    $result = [Activator]::CreateInstance($written.GetType())
+    $result.SetSecurityDescriptorSddlForm($observed, $sections)
+    return $result
+}
 function Assert-Equal($Actual, $Expected) {
     if ($Actual -cne $Expected) { throw "Expected $Expected, got $Actual" }
 }
@@ -51,6 +63,15 @@ try {
     Assert-Equal $failed $true
     Assert-Equal (Get-Text $unrecoverable 'settings.json') 'null'
     if ([IO.File]::Exists((Join-Path $unrecoverable 'policy-acl.json'))) { throw 'Migration marked a failed upgrade as successful' }
+
+    foreach ($fault in 'extra-write','owner','inheritance') {
+        $aclFault = $fault
+        $failed = $false
+        $unsafe = Join-Path $root $fault
+        try { & $migration -Root $unsafe } catch { $failed = $_.Exception.Message -like 'Unexpected ACL on *' }
+        Assert-Equal $failed $true
+        if ([IO.File]::Exists((Join-Path $unsafe 'policy-acl.json'))) { throw "Unsafe ACL accepted: $fault" }
+    }
 } finally {
     [IO.Directory]::Delete($root, $true)
 }

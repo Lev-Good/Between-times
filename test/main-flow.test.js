@@ -2798,10 +2798,11 @@ test('system watchdog: an interrupted copy cannot replace either install tree or
   const originalPackage = fs.readFileSync(path.join(appDir, 'package.json'), 'utf8');
   const backupSettings = path.join(pd, 'settings.backup.json');
   fs.writeFileSync(backupSettings, '{"theme":"dark"}');
-  const copy = fs.cpSync;
+  const copy = fs.promises.cp;
   let interrupted = false;
-  fs.cpSync = (src, dst, options) => {
+  fs.promises.cp = async (src, dst, options) => {
     if (src === appDir && String(dst).startsWith(pd + '.stage-')) {
+      await new Promise((resolve) => setImmediate(resolve));
       interrupted = true;
       fs.copyFileSync(path.join(src, path.basename(process.execPath)), path.join(dst, path.basename(process.execPath)));
       fs.copyFileSync(path.join(src, 'package.json'), path.join(dst, 'package.json'));
@@ -2819,7 +2820,7 @@ test('system watchdog: an interrupted copy cannot replace either install tree or
       assert.equal(fs.readdirSync(path.dirname(pd)).some((name) => name.startsWith('app.stage-')), false);
     });
   } finally {
-    fs.cpSync = copy;
+    fs.promises.cp = copy;
     m.cleanup();
   }
 });

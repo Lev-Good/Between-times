@@ -408,7 +408,7 @@ test('main: לפני החלפת העותק המוגן עוצרים את השומ
   const main = read('main.js');
   const start = main.indexOf('async function replaceVerifiedTree');
   const replaceFn = main.slice(start, main.indexOf('\n}', start));
-  const order = ['fs.cpSync', 'verifyIntegrityManifest(staged', 'liftDirProtection(dst)', 'fs.renameSync(staged, dst)'];
+  const order = ['await copyInstallationTree', 'await verifyInstallationHashes(staged', 'liftDirProtection(dst)', 'fs.renameSync(staged, dst)'];
   let last = -1;
   for (const step of order) {
     const at = replaceFn.indexOf(step);
