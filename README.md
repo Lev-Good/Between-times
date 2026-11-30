@@ -4,6 +4,10 @@
 
 נוצר באהבה על ידי **לב טוב דיגיטל** — [digital.levtov.uk](https://digital.levtov.uk/) • [mytovmail@gmail.com](mailto:mytovmail@gmail.com)
 
+## הורדה ועדכון ידני
+
+להתקנה חדשה או לעדכון ידני, פתחו את [המהדורה העדכנית המומלצת ל־Windows](https://github.com/Lev-Good/Between-times/releases/latest) ובחרו בקובץ המתקין שמתחיל ב־`Setup` ומסתיים ב־`.exe`.
+
 ## תכונות
 
 - **לוח זמנים שבועי** — לכל יום בשבוע מגדירים חלונות זמן (מותר/חסום), עם שעון 24 שעות שמראה את כל שעות היממה
